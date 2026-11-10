@@ -493,6 +493,12 @@ async function getBS(org) {
   return result;
 }
 
+// Balance sheet as at a specific date (used for the FY-opening position, to measure dividends declared this FY)
+async function getBSAt(org, date) {
+  const data = await xGet(org,`/Reports/BalanceSheet?date=${date}&paymentsOnly=false`);
+  return parseReport(data, org+' BS '+date);
+}
+
 // Build a hierarchical section tree from a Xero report's raw Rows (for the detailed BS view)
 // Returns [{title, total, rows:[{name,value}], subs:[...]}]
 function buildBSTree(rawRows, mult) {
@@ -564,6 +570,15 @@ async function refreshAll() {
       getBS('uk').catch(e=>{console.warn('UK BS:',e);return{};}),
       getBS('bv').catch(e=>{console.warn('BV BS:',e);return{};}),
       getBS('ard').catch(e=>{console.warn('ARD BS:',e);return{};}),
+    ]);
+
+    // Opening balance sheets (31 March, the day before the FY starts) — dividends declared THIS FY = movement since then.
+    // Failure here never blocks the dashboard; it only falls back to the full Dividends balance.
+    const _fyOpen = `${getFYYear(new Date().toISOString().slice(0,10))}-03-31`;
+    const [ukBSo,bvBSo,ardBSo] = await Promise.all([
+      getBSAt('uk',_fyOpen).catch(e=>{console.warn('UK BS open:',e);return null;}),
+      getBSAt('bv',_fyOpen).catch(e=>{console.warn('BV BS open:',e);return null;}),
+      getBSAt('ard',_fyOpen).catch(e=>{console.warn('ARD BS open:',e);return null;}),
     ]);
 
     // FX from BV BS footer (XE.com rate)
@@ -671,11 +686,23 @@ async function refreshAll() {
     // If BV CY is negative but BV P&L net is positive, use P&L net (BS returning wrong period)
     const bvRet  = c(bvRetRaw);
     const bvCY   = (bvCYRaw > 0) ? c(bvCYRaw) : c(bvNetEUR);
-    // ARD: BS snaps to 31 Mar 2026. CY on BS = last FY profit = £33,119
-    // Use hardcoded known value since ARD BS always returns March figures
-    const ardRet = ardBS['Current Year Earnings']||ardBS['Retained Earnings']||33119.14;
+    // ARD: read Retained Earnings directly. (Previously this read Current Year Earnings by mistake,
+    // so ARD's current-year profit was counted twice in Available for Dividend.)
+    const ardRet = ardBS['Retained Earnings']||0;
     const ardCY  = ardNet;
-    const distribTotal = ukRet+ukCY+bvRet+bvCY+ardRet+ardCY;
+
+    // Dividends — Xero equity account "Dividends" (a debit, shown negative on the balance sheet).
+    // The balance as at today reduces distributable reserves whichever year it was declared in;
+    // the movement since 31 March is what has been declared in THIS financial year.
+    const divBal = bs => (bs && bs['Dividends']) || 0;
+    const divFY  = (now, open) => -(divBal(now) - (open ? divBal(open) : 0));
+    const ukDivBal  = divBal(ukBS),      ukDivFY  = divFY(ukBS, ukBSo);
+    const bvDivBal  = c(divBal(bvBS)),   bvDivFY  = c(divFY(bvBS, bvBSo));
+    const ardDivBal = divBal(ardBS),     ardDivFY = divFY(ardBS, ardBSo);
+    const divOpenOK = !!(ukBSo && bvBSo && ardBSo);
+
+    const distribGross = ukRet+ukCY+bvRet+bvCY+ardRet+ardCY;                  // before dividends
+    const distribTotal = distribGross + ukDivBal + bvDivBal + ardDivBal;       // remaining after dividends declared
     // Debug
     console.log('Cap fix: ukRet='+ukRet.toFixed(0)+' ukCY='+ukCY.toFixed(0)+' bvRetRaw='+bvRetRaw.toFixed(0)+' bvCYRaw='+bvCYRaw.toFixed(0)+' bvCY='+bvCY.toFixed(0)+' ardRet='+ardRet.toFixed(0));
 
@@ -688,15 +715,16 @@ async function refreshAll() {
       refreshedAt: new Date(), fx,
       rawPL: {uk: ukPL, bv: bvPL, ard: ardPL},
       uk:  {extSales:ukExtSales,interco:ukInterco,totalSales:ukTotalSales,
-            cos:ukCOS,gp:ukGP,admin:ukAdmin,net:ukNet,ret:ukRet,cy:ukCY,
+            cos:ukCOS,gp:ukGP,admin:ukAdmin,net:ukNet,ret:ukRet,cy:ukCY,div:ukDivFY,
             margin:ukMargin,marginPct:ukMarginPct},
       bv:  {extEUR:bvExtEUR,intercoEUR:bvIntercoEUR,extGBP:c(bvExtEUR),
-            gpGBP:c(bvGrossEUR),expGBP:c(bvExpEUR),netGBP:c(bvNetEUR),ret:bvRet,cy:bvCY,
+            gpGBP:c(bvGrossEUR),expGBP:c(bvExpEUR),netGBP:c(bvNetEUR),ret:bvRet,cy:bvCY,div:bvDivFY,
             margin:bvMarginGBP,marginPct:bvMarginPct},
-      ard: {income:ardIncome,exp:ardAdmin,net:ardNet,ret:ardRet,cy:ardCY},
+      ard: {income:ardIncome,exp:ardAdmin,net:ardNet,ret:ardRet,cy:ardCY,div:ardDivFY},
       cons:{extSales:consExt,gp:consGP,net:consNet,gpPct,margin:consMargin,marginPct,intercoElim:intercoTotal},
       bs:  {ukStock,bvStock,ukDeb,bvDeb,ukCred,bvCred,ukCash,bvBank,ardCash,wc},
-      cap: {ukRet,ukCY,bvRet,bvCY,ardRet,ardCY,distribTotal},
+      cap: {ukRet,ukCY,bvRet,bvCY,ardRet,ardCY,distribTotal,distribGross,
+            ukDivBal,bvDivBal,ardDivBal,ukDivFY,bvDivFY,ardDivFY,divOpenOK},
       fac: {
         virIF:   {actual:virIF,  limit:1500000,name:'Virgin IF (UK)'},
         virPurch:{actual:virPurch,limit:2000000,name:'Virgin Purchase (UK)'},
@@ -767,7 +795,7 @@ function renderOverview(el) {
   const _fyLabel=`FY ${_fyY}/${String((_fyY+1)%100).padStart(2,'0')}`;
   el.innerHTML=`
   <div class="ph"><div class="pt">Group Overview — Live</div>
-  <div class="ps">As at ${now} · data run ${d.refreshedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})} · EUR→GBP @ ${d.fx.toFixed(4)} · Interco eliminated: ${fmt(co.intercoElim)} · <span style="color:var(--purple)">build UKNET-4</span></div>
+  <div class="ps">As at ${now} · data run ${d.refreshedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})} · EUR→GBP @ ${d.fx.toFixed(4)} · Interco eliminated: ${fmt(co.intercoElim)} · <span style="color:var(--purple)">build Pitohui 1178 - 10.11.2026 - 07.31</span></div>
   <div class="ps" style="margin-top:4px"><strong style="color:var(--teal)">Year-to-date:</strong> ${_ytdFrom} – ${_ytdTo} (${_fyLabel}) — sales, margin &amp; profit are cumulative for this period; balance-sheet items are as at the run date.</div></div>
   <div class="kgrid" style="grid-template-columns:repeat(6,1fr)">
     <div class="kcard"><div class="klabel">External Sales</div><div class="kval">${fmt(co.extSales)}</div><div class="ksub">excl. intercompany</div></div>
@@ -775,7 +803,7 @@ function renderOverview(el) {
     <div class="kcard" style="border-color:var(--teal)"><div class="klabel">Margin %</div><div class="kval" style="color:var(--teal)">${fmtP(co.marginPct)}</div><div class="ksub">Product margin ${fmt(co.margin)} ÷ ext. sales</div></div>
     <div class="kcard"><div class="klabel">Net Profit</div><div class="kval ${co.net<0?'red':'green'}">${fmt(co.net)}</div><div class="ksub">All 3 entities combined</div></div>
     <div class="kcard"><div class="klabel">Working Capital</div><div class="kval">${fmt(d.bs.wc)}</div><div class="ksub">Stock+Debtors−Creditors</div></div>
-    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Available for Dividend</div><div class="kval green">${fmt(d.cap.distribTotal)}</div><div class="ksub">Retained+CY, excl. share capital</div></div>
+    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Available for Dividend</div><div class="kval ${d.cap.distribTotal<0?'red':'green'}">${fmt(d.cap.distribTotal)}</div><div class="ksub">${d.cap.ardDivFY?`After ${fmt(d.cap.ardDivFY)} dividends drawn this FY`:'No dividends drawn this FY'}</div></div>
   </div>
   <div class="egrid">
     <div class="ecard"><div class="eheader"><div class="sdot" style="background:var(--amber);width:7px;height:7px;border-radius:50%;flex-shrink:0"></div><div class="ename">${FLAG_GB}ARD International</div><div class="eccy">Holding·£</div></div>
@@ -786,6 +814,7 @@ function renderOverview(el) {
       <div class="erow"><div class="elbl">Investment in subs</div><div class="eval">${fmtF(d.ardInv)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(ard.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${ard.cy<0?'red':'green'}">${fmtF(ard.cy)}</div></div>
+      <div class="erow"><div class="elbl">Dividends drawn (FY)</div><div class="eval ${ard.div?'red':''}">${ard.div?fmtF(-ard.div):'—'}</div></div>
     </div></div>
     <div class="ecard"><div class="eheader"><div class="sdot" style="background:var(--teal);width:7px;height:7px;border-radius:50%;flex-shrink:0"></div><div class="ename">${FLAG_GB}Oxbridge Associates UK Ltd</div><div class="eccy">Trading·£</div></div>
     <div class="erows">
@@ -798,6 +827,7 @@ function renderOverview(el) {
       <div class="erow"><div class="elbl">Net profit</div><div class="eval ${uk.net<0?'red':'green'}">${fmtF(uk.net)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(uk.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${uk.cy<0?'red':'green'}">${fmtF(uk.cy)}</div></div>
+      ${uk.div?`<div class="erow"><div class="elbl">Dividend paid to ARD (FY)</div><div class="eval red">${fmtF(-uk.div)}</div></div>`:''}
     </div></div>
     <div class="ecard"><div class="eheader"><div class="sdot" style="background:var(--blue);width:7px;height:7px;border-radius:50%;flex-shrink:0"></div><div class="ename">${FLAG_NL}Oxbridge Associates BV</div><div class="eccy">Trading·€→£@${d.fx.toFixed(4)}</div></div>
     <div class="erows">
@@ -810,6 +840,7 @@ function renderOverview(el) {
       <div class="erow"><div class="elbl">Net profit</div><div class="eval ${bv.netGBP<0?'red':'green'}">${fmtF(bv.netGBP)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(bv.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${bv.cy<0?'red':'green'}">${fmtF(bv.cy)}</div></div>
+      ${bv.div?`<div class="erow"><div class="elbl">Dividend paid to UK (FY)</div><div class="eval red">${fmtF(-bv.div)}</div></div>`:''}
     </div></div>
   </div>
   <div class="twrap"><table class="ptable">
@@ -1022,25 +1053,34 @@ function renderBalance(el) {
 
 function renderCapital(el) {
   const d=S.data, cap=d.cap;
+  const _ardD=cap.ardRet+cap.ardCY+cap.ardDivBal, _ukD=cap.ukRet+cap.ukCY+cap.ukDivBal, _bvD=cap.bvRet+cap.bvCY+cap.bvDivBal;
+  const _divT=cap.ardDivBal+cap.ukDivBal+cap.bvDivBal;
+  const _fyS=getFYYear(d.refreshedAt.toISOString().slice(0,10)), _fyLbl=`FY ${_fyS}/${String((_fyS+1)%100).padStart(2,'0')}`;
+  const _bf=Math.abs(-_divT-(cap.ardDivFY+cap.ukDivFY+cap.bvDivFY));
+  const _bfNote=_bf>1?` The Dividends balances also include ${fmtF(_bf)} from earlier years not yet cleared to retained earnings — still deducted above.`:'';
   el.innerHTML=`
   <div class="ph"><div class="pt">Capital &amp; Reserves — Distributable</div><div class="ps">Live · ${d.refreshedAt.toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})}</div></div>
-  <div class="kgrid" style="grid-template-columns:repeat(4,1fr)">
-    <div class="kcard"><div class="klabel">ARD Distributable</div><div class="kval ${cap.ardRet+cap.ardCY<0?'red':'green'}">${fmtF(cap.ardRet+cap.ardCY)}</div><div class="ksub">CY: ${fmtF(cap.ardCY)}</div></div>
-    <div class="kcard"><div class="klabel">UK Distributable</div><div class="kval ${cap.ukRet+cap.ukCY<0?'red':'green'}">${fmtF(cap.ukRet+cap.ukCY)}</div><div class="ksub">CY: ${fmtF(cap.ukCY)}</div></div>
-    <div class="kcard"><div class="klabel">BV Distributable</div><div class="kval ${cap.bvRet+cap.bvCY<0?'red':'green'}">${fmtF(cap.bvRet+cap.bvCY)}</div><div class="ksub">CY: ${fmtF(cap.bvCY)}</div></div>
-    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Total Available for Dividend</div><div class="kval ${cap.distribTotal<0?'red':'green'}">${fmtF(cap.distribTotal)}</div><div class="ksub">Retained+CY all entities · excl. share capital</div></div>
+  <div class="kgrid" style="grid-template-columns:repeat(5,1fr)">
+    <div class="kcard"><div class="klabel">ARD Distributable</div><div class="kval ${_ardD<0?'red':'green'}">${fmtF(_ardD)}</div><div class="ksub">CY: ${fmtF(cap.ardCY)}${cap.ardDivBal?` · Divs: ${fmtF(cap.ardDivBal)}`:''}</div></div>
+    <div class="kcard"><div class="klabel">UK Distributable</div><div class="kval ${_ukD<0?'red':'green'}">${fmtF(_ukD)}</div><div class="ksub">CY: ${fmtF(cap.ukCY)}${cap.ukDivBal?` · Divs: ${fmtF(cap.ukDivBal)}`:''}</div></div>
+    <div class="kcard"><div class="klabel">BV Distributable</div><div class="kval ${_bvD<0?'red':'green'}">${fmtF(_bvD)}</div><div class="ksub">CY: ${fmtF(cap.bvCY)}${cap.bvDivBal?` · Divs: ${fmtF(cap.bvDivBal)}`:''}</div></div>
+    <div class="kcard" style="border-color:var(--red)"><div class="klabel">Dividends Drawn YTD</div><div class="kval ${cap.ardDivFY?'red':''}">${fmtF(cap.ardDivFY)}</div><div class="ksub">Paid to you by ARD · ${_fyLbl}</div></div>
+    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Remaining Available for Dividend</div><div class="kval ${cap.distribTotal<0?'red':'green'}">${fmtF(cap.distribTotal)}</div><div class="ksub">Retained + CY − dividends · excl. share capital &amp; premium</div></div>
   </div>
   <div class="twrap"><table class="ptable">
-    <thead><tr><th style="text-align:left">Entity</th><th>Retained Earnings</th><th>Current Year</th><th>Distributable Total</th></tr></thead>
+    <thead><tr><th style="text-align:left">Entity</th><th>Retained Earnings</th><th>Current Year</th><th>Dividends</th><th>Distributable Total</th></tr></thead>
     <tbody>
-      <tr><td style="text-align:left">${FLAG_GB}ARD International</td><td>${fmtF(cap.ardRet)}</td><td class="${vc(cap.ardCY)}">${fmtF(cap.ardCY)}</td><td class="${vc(cap.ardRet+cap.ardCY)}" style="font-weight:600">${fmtF(cap.ardRet+cap.ardCY)}</td></tr>
-      <tr><td style="text-align:left">${FLAG_GB}Oxbridge Associates UK Ltd</td><td>${fmtF(cap.ukRet)}</td><td class="${vc(cap.ukCY)}">${fmtF(cap.ukCY)}</td><td class="${vc(cap.ukRet+cap.ukCY)}" style="font-weight:600">${fmtF(cap.ukRet+cap.ukCY)}</td></tr>
-      <tr><td style="text-align:left">${FLAG_NL}Oxbridge Associates BV (£)</td><td>${fmtF(cap.bvRet)}</td><td class="${vc(cap.bvCY)}">${fmtF(cap.bvCY)}</td><td class="${vc(cap.bvRet+cap.bvCY)}" style="font-weight:600">${fmtF(cap.bvRet+cap.bvCY)}</td></tr>
-      <tr class="tr-t"><td style="text-align:left">Group Total</td><td style="font-weight:700">${fmtF(cap.ukRet+cap.bvRet+cap.ardRet)}</td><td class="${vc(cap.ukCY+cap.bvCY+cap.ardCY)}" style="font-weight:700">${fmtF(cap.ukCY+cap.bvCY+cap.ardCY)}</td><td class="${vc(cap.distribTotal)}" style="font-weight:700;font-size:15px">${fmtF(cap.distribTotal)}</td></tr>
+      <tr><td style="text-align:left">${FLAG_GB}ARD International</td><td>${fmtF(cap.ardRet)}</td><td class="${vc(cap.ardCY)}">${fmtF(cap.ardCY)}</td><td class="${vc(cap.ardDivBal)}">${cap.ardDivBal?fmtF(cap.ardDivBal):'—'}</td><td class="${vc(_ardD)}" style="font-weight:600">${fmtF(_ardD)}</td></tr>
+      <tr><td style="text-align:left">${FLAG_GB}Oxbridge Associates UK Ltd</td><td>${fmtF(cap.ukRet)}</td><td class="${vc(cap.ukCY)}">${fmtF(cap.ukCY)}</td><td class="${vc(cap.ukDivBal)}">${cap.ukDivBal?fmtF(cap.ukDivBal):'—'}</td><td class="${vc(_ukD)}" style="font-weight:600">${fmtF(_ukD)}</td></tr>
+      <tr><td style="text-align:left">${FLAG_NL}Oxbridge Associates BV (£)</td><td>${fmtF(cap.bvRet)}</td><td class="${vc(cap.bvCY)}">${fmtF(cap.bvCY)}</td><td class="${vc(cap.bvDivBal)}">${cap.bvDivBal?fmtF(cap.bvDivBal):'—'}</td><td class="${vc(_bvD)}" style="font-weight:600">${fmtF(_bvD)}</td></tr>
+      <tr class="tr-t"><td style="text-align:left">Group Total</td><td style="font-weight:700">${fmtF(cap.ukRet+cap.bvRet+cap.ardRet)}</td><td class="${vc(cap.ukCY+cap.bvCY+cap.ardCY)}" style="font-weight:700">${fmtF(cap.ukCY+cap.bvCY+cap.ardCY)}</td><td class="${vc(_divT)}" style="font-weight:700">${_divT?fmtF(_divT):'—'}</td><td class="${vc(cap.distribTotal)}" style="font-weight:700;font-size:15px">${fmtF(cap.distribTotal)}</td></tr>
     </tbody>
   </table></div>
+  <div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);padding:14px 16px;font-size:12px;color:var(--text2);margin-bottom:12px">
+    <strong style="color:var(--text)">Dividends declared this financial year (${_fyLbl}, since 1 Apr):</strong> ARD → you ${fmtF(cap.ardDivFY)} · UK → ARD ${fmtF(cap.ukDivFY)} · BV → UK ${fmtF(cap.bvDivFY)}.${_bfNote}${cap.divOpenOK?'':' <span style="color:var(--red)">31 March balance sheet could not be read — "this FY" figures show the full Dividends balance.</span>'}
+  </div>
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);padding:14px 16px;font-size:12px;color:var(--text2)">
-    <strong style="color:var(--text)">Distribution route:</strong> BV → UK Ltd → ARD → shareholders. Each step requires a board resolution. BV converted at ${d.fx.toFixed(4)} EUR/GBP. Dutch withholding tax may apply on BV dividends. Share capital excluded — not distributable.
+    <strong style="color:var(--text)">Distribution route:</strong> BV → UK Ltd → ARD → shareholders. Each step requires a board resolution. BV converted at ${d.fx.toFixed(4)} EUR/GBP. Dutch withholding tax may apply on BV dividends. Share capital and share premium excluded — not distributable.
   </div>`;
 }
 
