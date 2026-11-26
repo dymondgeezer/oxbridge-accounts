@@ -601,18 +601,19 @@ async function refreshAll() {
       'Total Turnover','Total Cost of Sales','Total Administrative Costs',
       'Total Other Income','Operating Profit',
       'Profit on Ordinary Activities Before Taxation','Profit after Taxation','_fx']);
-    const ukTax   = ukPL['Corporation Tax']||0;
+    const ukTax   = taxOf(ukPL);
     const ukAdminRebuild = ('Total Operating Expenses' in ukPL) ? ukPL['Total Operating Expenses']
                   : ('Total Administrative Costs' in ukPL) ? ukPL['Total Administrative Costs']
-                  : Object.entries(ukPL).filter(([k])=>!ukExclude.has(k)&&!k.startsWith('Total ')&&k!=='Corporation Tax').reduce((s,[,v])=>s+v,0);
+                  : Object.entries(ukPL).filter(([k])=>!ukExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
     // Anchor UK net to Xero's OWN Current Year Earnings (from the balance sheet) — the authoritative
     // bottom line. UK's P&L feed has no clean net row and doesn't expose every cost line (FX lines are
     // combined by Xero), so rebuilding from line items leaks; CY earnings is always the true YTD net.
     const ukNet   = ('Current Year Earnings' in ukBS) ? ukBS['Current Year Earnings']
                   : ('Net Profit' in ukPL) ? ukPL['Net Profit']
                   : (ukGP - ukAdminRebuild + ukOther - ukTax);
-    // Total admin shown as the balancing figure (= true all-in admin incl tax) so the card foots to net
-    const ukAdmin = ukGP + ukOther - ukNet;
+    const ukPBT   = ukNet + ukTax;               // profit before tax
+    // Total admin shown as the balancing figure (all-in admin EXCLUDING tax) so the card foots to PBT
+    const ukAdmin = ukGP + ukOther - ukPBT;
 
     // ── BV P&L
     const bvExtEUR     = bvPL['External Sales']||0;
@@ -624,8 +625,10 @@ async function refreshAll() {
     const bvExclude = new Set([...bvCOSkeys,'External Sales','Inter Co Sales',
       'Gross Profit','Net Profit','Total Trading Income','Total Cost of Sales',
       'Total Operating Expenses','_fx']);
-    const bvExpEUR  = Object.entries(bvPL).filter(([k])=>!bvExclude.has(k)&&!k.startsWith('Total ')).reduce((s,[,v])=>s+v,0);
-    const bvNetEUR  = ('Net Profit' in bvPL) ? bvPL['Net Profit'] : (bvGrossEUR - bvExpEUR);
+    const bvTaxEUR  = taxOf(bvPL);
+    const bvExpEUR  = Object.entries(bvPL).filter(([k])=>!bvExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
+    const bvNetEUR  = ('Net Profit' in bvPL) ? bvPL['Net Profit'] : (bvGrossEUR - bvExpEUR - bvTaxEUR);
+    const bvPBTEUR  = bvNetEUR + bvTaxEUR;
 
     // ── ARD P&L
     const ardIncome = ardPL['Sales']||0;
@@ -635,8 +638,10 @@ async function refreshAll() {
       'Total Turnover','Total Cost of Sales','Total Administrative Costs',
       'Operating Profit','Profit on Ordinary Activities Before Taxation',
       'Profit after Taxation','_fx']);
-    const ardAdmin  = Object.entries(ardPL).filter(([k])=>!ardExclude.has(k)&&!k.startsWith('Total ')).reduce((s,[,v])=>s+v,0);
-    const ardNet    = ('Net Profit' in ardPL) ? ardPL['Net Profit'] : ('Profit after Taxation' in ardPL) ? ardPL['Profit after Taxation'] : ('Operating Profit' in ardPL) ? ardPL['Operating Profit'] : (ardGP - ardAdmin);
+    const ardTax    = taxOf(ardPL);
+    const ardAdmin  = Object.entries(ardPL).filter(([k])=>!ardExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
+    const ardNet    = ('Net Profit' in ardPL) ? ardPL['Net Profit'] : ('Profit after Taxation' in ardPL) ? ardPL['Profit after Taxation'] : ('Operating Profit' in ardPL) ? ardPL['Operating Profit'] - ardTax : (ardGP - ardAdmin - ardTax);
+    const ardPBT    = ardNet + ardTax;
 
     // ── Interco eliminations
     const intercoTotal = ukInterco + c(bvIntercoEUR) + ardIncome;
@@ -644,7 +649,9 @@ async function refreshAll() {
     // ── Consolidated
     const consExt = ukExtSales + c(bvExtEUR);
     const consGP  = ukGP + c(bvGrossEUR);
-    const consNet = ukNet + c(bvNetEUR) + ardNet;
+    const consNet = ukNet + c(bvNetEUR) + ardNet;          // profit AFTER tax
+    const consTax = ukTax + c(bvTaxEUR) + ardTax;
+    const consPBT = consNet + consTax;                     // profit BEFORE tax
     const gpPct   = consExt>0 ? consGP/consExt : 0;
 
     // ── Product (cash) margin — matches management accounts: Sales − product COGS only
@@ -715,13 +722,13 @@ async function refreshAll() {
       refreshedAt: new Date(), fx,
       rawPL: {uk: ukPL, bv: bvPL, ard: ardPL},
       uk:  {extSales:ukExtSales,interco:ukInterco,totalSales:ukTotalSales,
-            cos:ukCOS,gp:ukGP,admin:ukAdmin,net:ukNet,ret:ukRet,cy:ukCY,div:ukDivFY,
+            cos:ukCOS,gp:ukGP,admin:ukAdmin,net:ukNet,tax:ukTax,pbt:ukPBT,ret:ukRet,cy:ukCY,div:ukDivFY,
             margin:ukMargin,marginPct:ukMarginPct},
       bv:  {extEUR:bvExtEUR,intercoEUR:bvIntercoEUR,extGBP:c(bvExtEUR),
-            gpGBP:c(bvGrossEUR),expGBP:c(bvExpEUR),netGBP:c(bvNetEUR),ret:bvRet,cy:bvCY,div:bvDivFY,
+            gpGBP:c(bvGrossEUR),expGBP:c(bvExpEUR),netGBP:c(bvNetEUR),taxGBP:c(bvTaxEUR),pbtGBP:c(bvPBTEUR),ret:bvRet,cy:bvCY,div:bvDivFY,
             margin:bvMarginGBP,marginPct:bvMarginPct},
-      ard: {income:ardIncome,exp:ardAdmin,net:ardNet,ret:ardRet,cy:ardCY,div:ardDivFY},
-      cons:{extSales:consExt,gp:consGP,net:consNet,gpPct,margin:consMargin,marginPct,intercoElim:intercoTotal},
+      ard: {income:ardIncome,exp:ardAdmin,net:ardNet,tax:ardTax,pbt:ardPBT,ret:ardRet,cy:ardCY,div:ardDivFY},
+      cons:{extSales:consExt,gp:consGP,net:consNet,tax:consTax,pbt:consPBT,gpPct,margin:consMargin,marginPct,intercoElim:intercoTotal},
       bs:  {ukStock,bvStock,ukDeb,bvDeb,ukCred,bvCred,ukCash,bvBank,ardCash,wc},
       cap: {ukRet,ukCY,bvRet,bvCY,ardRet,ardCY,distribTotal,distribGross,
             ukDivBal,bvDivBal,ardDivBal,ukDivFY,bvDivFY,ardDivFY,divOpenOK},
@@ -795,26 +802,28 @@ function renderOverview(el) {
   const _fyLabel=`FY ${_fyY}/${String((_fyY+1)%100).padStart(2,'0')}`;
   el.innerHTML=`
   <div class="ph"><div class="pt">Group Overview — Live</div>
-  <div class="ps">As at ${now} · data run ${d.refreshedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})} · EUR→GBP @ ${d.fx.toFixed(4)} · Interco eliminated: ${fmt(co.intercoElim)} · <span style="color:var(--purple)">build Pitohui 1178 - 10.11.2026 - 07.31</span></div>
+  <div class="ps">As at ${now} · data run ${d.refreshedAt.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})} · EUR→GBP @ ${d.fx.toFixed(4)} · Interco eliminated: ${fmt(co.intercoElim)} · <span style="color:var(--purple)">build Tchagra 1207 - 26.11.2026 - 09.17</span></div>
   <div class="ps" style="margin-top:4px"><strong style="color:var(--teal)">Year-to-date:</strong> ${_ytdFrom} – ${_ytdTo} (${_fyLabel}) — sales, margin &amp; profit are cumulative for this period; balance-sheet items are as at the run date.</div></div>
   <div class="kgrid" style="grid-template-columns:repeat(6,1fr)">
     <div class="kcard"><div class="klabel">External Sales</div><div class="kval">${fmt(co.extSales)}</div><div class="ksub">excl. intercompany</div></div>
     <div class="kcard"><div class="klabel">Total Sales</div><div class="kval">${fmt(co.extSales+co.intercoElim)}</div><div class="ksub">incl. interco ${fmt(co.intercoElim)}</div></div>
     <div class="kcard" style="border-color:var(--teal)"><div class="klabel">Margin %</div><div class="kval" style="color:var(--teal)">${fmtP(co.marginPct)}</div><div class="ksub">Product margin ${fmt(co.margin)} ÷ ext. sales</div></div>
-    <div class="kcard"><div class="klabel">Net Profit</div><div class="kval ${co.net<0?'red':'green'}">${fmt(co.net)}</div><div class="ksub">All 3 entities combined</div></div>
+    <div class="kcard"><div class="klabel">Profit Before Tax</div><div class="kval ${co.pbt<0?'red':'green'}">${fmt(co.pbt)}</div><div class="ksub">${co.tax?`After ${fmt(co.tax)} tax: ${fmt(co.net)}`:'All 3 entities · no tax posted'}</div></div>
     <div class="kcard"><div class="klabel">Working Capital</div><div class="kval">${fmt(d.bs.wc)}</div><div class="ksub">Stock+Debtors−Creditors</div></div>
-    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Available for Dividend</div><div class="kval ${d.cap.distribTotal<0?'red':'green'}">${fmt(d.cap.distribTotal)}</div><div class="ksub">${d.cap.ardDivFY?`After ${fmt(d.cap.ardDivFY)} dividends drawn this FY`:'No dividends drawn this FY'}</div></div>
+    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Distributable Reserves</div><div class="kval ${d.cap.distribTotal<0?'red':'green'}">${fmt(d.cap.distribTotal)}</div><div class="ksub">${d.cap.ardDivFY?`After ${fmt(d.cap.ardDivFY)} dividends paid this FY`:'No dividends paid this FY'}</div></div>
   </div>
   <div class="egrid">
     <div class="ecard"><div class="eheader"><div class="sdot" style="background:var(--amber);width:7px;height:7px;border-radius:50%;flex-shrink:0"></div><div class="ename">${FLAG_GB}ARD International</div><div class="eccy">Holding·£</div></div>
     <div class="erows">
       <div class="erow"><div class="elbl">Mgmt fee income</div><div class="eval green">${fmtF(ard.income)}</div></div>
       <div class="erow"><div class="elbl">Expenses</div><div class="eval red">${fmtF(ard.exp)}</div></div>
-      <div class="erow"><div class="elbl">Net profit</div><div class="eval ${ard.net<0?'red':'green'}">${fmtF(ard.net)}</div></div>
+      ${ard.tax?`<div class="erow"><div class="elbl">Profit before tax</div><div class="eval ${ard.pbt<0?'red':'green'}">${fmtF(ard.pbt)}</div></div>
+      <div class="erow"><div class="elbl">Corporation tax</div><div class="eval red">${fmtF(ard.tax)}</div></div>`:''}
+      <div class="erow"><div class="elbl">${ard.tax?'Profit after tax':'Net profit'}</div><div class="eval ${ard.net<0?'red':'green'}">${fmtF(ard.net)}</div></div>
       <div class="erow"><div class="elbl">Investment in subs</div><div class="eval">${fmtF(d.ardInv)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(ard.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${ard.cy<0?'red':'green'}">${fmtF(ard.cy)}</div></div>
-      <div class="erow"><div class="elbl">Dividends drawn (FY)</div><div class="eval ${ard.div?'red':''}">${ard.div?fmtF(-ard.div):'—'}</div></div>
+      <div class="erow"><div class="elbl">Dividends paid (FY)</div><div class="eval ${ard.div?'red':''}">${ard.div?fmtF(-ard.div):'—'}</div></div>
     </div></div>
     <div class="ecard"><div class="eheader"><div class="sdot" style="background:var(--teal);width:7px;height:7px;border-radius:50%;flex-shrink:0"></div><div class="ename">${FLAG_GB}Oxbridge Associates UK Ltd</div><div class="eccy">Trading·£</div></div>
     <div class="erows">
@@ -824,7 +833,9 @@ function renderOverview(el) {
       <div class="erow"><div class="elbl">Gross profit</div><div class="eval">${fmtF(uk.gp)}</div></div>
       <div class="erow"><div class="elbl">Margin %</div><div class="eval" style="color:var(--teal)">${fmtP(uk.marginPct)}</div></div>
       <div class="erow"><div class="elbl">Total admin costs</div><div class="eval red">${fmtF(uk.admin)}</div></div>
-      <div class="erow"><div class="elbl">Net profit</div><div class="eval ${uk.net<0?'red':'green'}">${fmtF(uk.net)}</div></div>
+      ${uk.tax?`<div class="erow"><div class="elbl">Profit before tax</div><div class="eval ${uk.pbt<0?'red':'green'}">${fmtF(uk.pbt)}</div></div>
+      <div class="erow"><div class="elbl">Corporation tax</div><div class="eval red">${fmtF(uk.tax)}</div></div>`:''}
+      <div class="erow"><div class="elbl">${uk.tax?'Profit after tax':'Net profit'}</div><div class="eval ${uk.net<0?'red':'green'}">${fmtF(uk.net)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(uk.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${uk.cy<0?'red':'green'}">${fmtF(uk.cy)}</div></div>
       ${uk.div?`<div class="erow"><div class="elbl">Dividend paid to ARD (FY)</div><div class="eval red">${fmtF(-uk.div)}</div></div>`:''}
@@ -837,7 +848,9 @@ function renderOverview(el) {
       <div class="erow"><div class="elbl">Total trading income (£)</div><div class="eval">${fmtF(bv.extGBP+bv.intercoEUR*d.fx)}</div></div>
       <div class="erow"><div class="elbl">Gross profit</div><div class="eval">${fmtF(bv.gpGBP)}</div></div>
       <div class="erow"><div class="elbl">Margin %</div><div class="eval" style="color:var(--teal)">${fmtP(bv.marginPct)}</div></div>
-      <div class="erow"><div class="elbl">Net profit</div><div class="eval ${bv.netGBP<0?'red':'green'}">${fmtF(bv.netGBP)}</div></div>
+      ${bv.taxGBP?`<div class="erow"><div class="elbl">Profit before tax</div><div class="eval ${bv.pbtGBP<0?'red':'green'}">${fmtF(bv.pbtGBP)}</div></div>
+      <div class="erow"><div class="elbl">Income tax</div><div class="eval red">${fmtF(bv.taxGBP)}</div></div>`:''}
+      <div class="erow"><div class="elbl">${bv.taxGBP?'Profit after tax':'Net profit'}</div><div class="eval ${bv.netGBP<0?'red':'green'}">${fmtF(bv.netGBP)}</div></div>
       <div class="erow"><div class="elbl">Retained earnings</div><div class="eval">${fmtF(bv.ret)}</div></div>
       <div class="erow"><div class="elbl">Current year</div><div class="eval ${bv.cy<0?'red':'green'}">${fmtF(bv.cy)}</div></div>
       ${bv.div?`<div class="erow"><div class="elbl">Dividend paid to UK (FY)</div><div class="eval red">${fmtF(-bv.div)}</div></div>`:''}
@@ -849,7 +862,9 @@ function renderOverview(el) {
       <tr><td style="text-align:left">External Sales</td><td>—</td><td>${fmtF(uk.extSales)}</td><td>${fmtF(bv.extGBP)}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700">${fmtF(co.extSales)}</td></tr>
       <tr><td style="text-align:left">Interco Sales</td><td class="mt">${fmtF(ard.income)}</td><td class="mt">${fmtF(uk.interco)}</td><td class="mt">${fmtF(bv.intercoEUR*d.fx)}</td><td class="vn">−${fmtF(co.intercoElim)}</td><td style="border-left:1px solid var(--border2);font-weight:700">—</td></tr>
       <tr class="tr-t"><td style="text-align:left">Gross Profit</td><td>—</td><td class="${vc(uk.gp)}">${fmtF(uk.gp)}</td><td class="${vc(bv.gpGBP)}">${fmtF(bv.gpGBP)}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700;color:${co.gp<0?'var(--red)':'var(--green)'}">${fmtF(co.gp)}</td></tr>
-      <tr class="tr-t"><td style="text-align:left">Net Profit</td><td class="${vc(ard.net)}">${fmtF(ard.net)}</td><td class="${vc(uk.net)}">${fmtF(uk.net)}</td><td class="${vc(bv.netGBP)}">${fmtF(bv.netGBP)}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700;color:${co.net<0?'var(--red)':'var(--green)'}">${fmtF(co.net)}</td></tr>
+      <tr class="tr-t"><td style="text-align:left">Profit Before Tax</td><td class="${vc(ard.pbt)}">${fmtF(ard.pbt)}</td><td class="${vc(uk.pbt)}">${fmtF(uk.pbt)}</td><td class="${vc(bv.pbtGBP)}">${fmtF(bv.pbtGBP)}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700;color:${co.pbt<0?'var(--red)':'var(--green)'}">${fmtF(co.pbt)}</td></tr>
+      <tr><td style="text-align:left;padding-left:20px">Corporation / income tax</td><td class="${ard.tax?'vn':'mt'}">${ard.tax?fmtF(-ard.tax):'—'}</td><td class="${uk.tax?'vn':'mt'}">${uk.tax?fmtF(-uk.tax):'—'}</td><td class="${bv.taxGBP?'vn':'mt'}">${bv.taxGBP?fmtF(-bv.taxGBP):'—'}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700" class="${co.tax?'vn':'mt'}">${co.tax?fmtF(-co.tax):'—'}</td></tr>
+      <tr class="tr-t"><td style="text-align:left">Profit After Tax</td><td class="${vc(ard.net)}">${fmtF(ard.net)}</td><td class="${vc(uk.net)}">${fmtF(uk.net)}</td><td class="${vc(bv.netGBP)}">${fmtF(bv.netGBP)}</td><td>—</td><td style="border-left:1px solid var(--border2);font-weight:700;color:${co.net<0?'var(--red)':'var(--green)'}">${fmtF(co.net)}</td></tr>
     </tbody>
   </table></div>`;
 }
@@ -875,7 +890,7 @@ function renderPnL(el) {
     'Total Turnover','Total Cost of Sales','Total Administrative Costs',
     'Total Other Income','Operating Profit',
     'Profit on Ordinary Activities Before Taxation','Profit after Taxation','_fx']);
-  const ukAdminLines = Object.entries(raw.uk||{}).filter(([k,v])=>!ukExcludeAll.has(k)&&v!==0);
+  const ukAdminLines = Object.entries(raw.uk||{}).filter(([k,v])=>!ukExcludeAll.has(k)&&!TAX_SET.has(k)&&v!==0);
   const ukCOSLines   = Object.entries(raw.uk||{}).filter(([k])=>ukCOSkeys.has(k));
   // UK's P&L feed doesn't expose every cost line (Xero combines the FX lines), so the visible
   // admin lines won't sum to the authoritative total — show the difference as one labelled line.
@@ -887,14 +902,19 @@ function renderPnL(el) {
   const bvExcludeAll = new Set([...bvCOSkeys,'External Sales','Inter Co Sales',
     'Gross Profit','Net Profit','Total Trading Income','Total Cost of Sales',
     'Total Operating Expenses','_fx']);
-  const bvExpLines = Object.entries(raw.bv||{}).filter(([k,v])=>!bvExcludeAll.has(k)&&v!==0);
+  const bvExpLines = Object.entries(raw.bv||{}).filter(([k,v])=>!bvExcludeAll.has(k)&&!TAX_SET.has(k)&&v!==0);
   const bvCOSLines = Object.entries(raw.bv||{}).filter(([k])=>bvCOSkeys.has(k));
 
   const ardExcludeAll = new Set(['Sales','Direct Wages','Gross Profit','Net Profit',
     'Total Turnover','Total Cost of Sales','Total Administrative Costs',
     'Operating Profit','Profit on Ordinary Activities Before Taxation',
     'Profit after Taxation','_fx']);
-  const ardExpLines = Object.entries(raw.ard||{}).filter(([k,v])=>!ardExcludeAll.has(k)&&v!==0);
+  const ardExpLines = Object.entries(raw.ard||{}).filter(([k,v])=>!ardExcludeAll.has(k)&&!TAX_SET.has(k)&&v!==0);
+  // PBT → tax → PAT block, shared by every P&L table
+  const taxRows = (pbt, tax, pat, big=false) => `
+        <tr class="tr-t"><td style="text-align:left">Profit Before Tax</td><td class="${vc(pbt)}"${big?' style="font-size:15px"':''}>${fmtF(pbt)}</td></tr>
+        <tr><td style="text-align:left;padding-left:14px">Corporation / income tax</td><td class="${tax?'vn':'mt'}">${tax?fmtF(-tax):'—'}</td></tr>
+        <tr class="tr-t"><td style="text-align:left">Profit After Tax${big?' (Group)':''}</td><td class="${vc(pat)}" style="font-size:${big?15:13}px;font-weight:700">${fmtF(pat)}</td></tr>`;
 
   const lineRows = (lines, prefix, fmtFn) => lines.map(([k,v])=>
     `<tr class="detail-row detail-${prefix}" style="display:none">
@@ -919,7 +939,7 @@ function renderPnL(el) {
         ${lineRows(ukAdminLines,'ukadm',fmtF)}
         ${Math.abs(ukAdminRecon)>1 ? `<tr class="detail-row detail-ukadm" style="display:none"><td style="text-align:left;padding-left:28px;color:var(--text3)">FX &amp; other (per Xero)</td><td class="${vc(-ukAdminRecon)}">${fmtF(Math.abs(ukAdminRecon))}</td></tr>` : ''}
         <tr><td style="text-align:left">Other Income</td><td class="vp">${fmtF(uk.admin>0?(raw.uk?.['Inter-entity BV TP Adjustment']||0)+(raw.uk?.['Sundry Receipts']||0):0)}</td></tr>
-        <tr class="tr-t"><td style="text-align:left">Net Profit</td><td class="${vc(uk.net)}" style="font-size:13px;font-weight:700">${fmtF(uk.net)}</td></tr>
+        ${taxRows(uk.pbt, uk.tax, uk.net)}
       </tbody>
     </table></div>
 
@@ -934,9 +954,9 @@ function renderPnL(el) {
         <tr class="tr-t"><td style="text-align:left">Gross Profit</td><td class="${vc(bv.gpGBP)}">${fmtF(bv.gpGBP)}</td></tr>
         <tr><td style="text-align:left;padding-left:14px;color:var(--text3)">GP Margin</td><td class="mt">${fmtP(bv.gpGBP/bv.extGBP)}</td></tr>
         <tr class="tr-h"><td colspan="2">Operating Expenses <button class="expand-btn" id="expand-bvexp" onclick="toggleSection('bvexp')">▼</button></td></tr>
-        ${Object.entries(raw.bv||{}).filter(([k,v])=>!bvExcludeAll.has(k)&&v!==0).map(([k,v])=>
+        ${bvExpLines.map(([k,v])=>
           `<tr class="detail-row detail-bvexp" style="display:none"><td style="text-align:left;padding-left:28px">${k}</td><td class="${vc(-v)}">${fmtF(Math.abs(v)*d.fx)}</td></tr>`).join('')}
-        <tr class="tr-t"><td style="text-align:left">Net Profit</td><td class="${vc(bv.netGBP)}" style="font-size:13px;font-weight:700">${fmtF(bv.netGBP)}</td></tr>
+        ${taxRows(bv.pbtGBP, bv.taxGBP, bv.netGBP)}
       </tbody>
     </table></div>
 
@@ -948,7 +968,7 @@ function renderPnL(el) {
         <tr class="tr-h"><td colspan="2">Admin Expenses <button class="expand-btn" id="expand-ardadm" onclick="toggleSection('ardadm')">▼</button></td></tr>
         ${ardExpLines.map(([k,v])=>
           `<tr class="detail-row detail-ardadm" style="display:none"><td style="text-align:left;padding-left:28px">${k}</td><td class="vn">${fmtF(Math.abs(v))}</td></tr>`).join('')}
-        <tr class="tr-t"><td style="text-align:left">Net Profit</td><td class="${vc(ard.net)}" style="font-size:13px;font-weight:700">${fmtF(ard.net)}</td></tr>
+        ${taxRows(ard.pbt, ard.tax, ard.net)}
       </tbody>
     </table></div>
   </div>
@@ -960,7 +980,7 @@ function renderPnL(el) {
       <tr><td style="text-align:left;padding-left:20px;color:var(--text3)">Interco eliminated</td><td class="mt">−${fmtF(co.intercoElim)}</td></tr>
       <tr class="tr-t"><td style="text-align:left">Gross Profit</td><td class="${vc(co.gp)}">${fmtF(co.gp)}</td></tr>
       <tr><td style="text-align:left;padding-left:20px;color:var(--text3)">GP Margin %</td><td class="mt">${fmtP(co.gpPct)}</td></tr>
-      <tr class="tr-t"><td style="text-align:left">Net Profit (Group)</td><td class="${vc(co.net)}" style="font-size:15px">${fmtF(co.net)}</td></tr>
+      ${taxRows(co.pbt, co.tax, co.net, true)}
     </tbody>
   </table></div>`;
 }
@@ -1059,16 +1079,16 @@ function renderCapital(el) {
   const _bf=Math.abs(-_divT-(cap.ardDivFY+cap.ukDivFY+cap.bvDivFY));
   const _bfNote=_bf>1?` The Dividends balances also include ${fmtF(_bf)} from earlier years not yet cleared to retained earnings — still deducted above.`:'';
   el.innerHTML=`
-  <div class="ph"><div class="pt">Capital &amp; Reserves — Distributable</div><div class="ps">Live · ${d.refreshedAt.toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})}</div></div>
+  <div class="ph"><div class="pt">Capital &amp; Reserves — Distributable Reserves</div><div class="ps">Live · ${d.refreshedAt.toLocaleString('en-GB',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})}</div></div>
   <div class="kgrid" style="grid-template-columns:repeat(5,1fr)">
     <div class="kcard"><div class="klabel">ARD Distributable</div><div class="kval ${_ardD<0?'red':'green'}">${fmtF(_ardD)}</div><div class="ksub">CY: ${fmtF(cap.ardCY)}${cap.ardDivBal?` · Divs: ${fmtF(cap.ardDivBal)}`:''}</div></div>
     <div class="kcard"><div class="klabel">UK Distributable</div><div class="kval ${_ukD<0?'red':'green'}">${fmtF(_ukD)}</div><div class="ksub">CY: ${fmtF(cap.ukCY)}${cap.ukDivBal?` · Divs: ${fmtF(cap.ukDivBal)}`:''}</div></div>
     <div class="kcard"><div class="klabel">BV Distributable</div><div class="kval ${_bvD<0?'red':'green'}">${fmtF(_bvD)}</div><div class="ksub">CY: ${fmtF(cap.bvCY)}${cap.bvDivBal?` · Divs: ${fmtF(cap.bvDivBal)}`:''}</div></div>
-    <div class="kcard" style="border-color:var(--red)"><div class="klabel">Dividends Drawn YTD</div><div class="kval ${cap.ardDivFY?'red':''}">${fmtF(cap.ardDivFY)}</div><div class="ksub">Paid to you by ARD · ${_fyLbl}</div></div>
-    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Remaining Available for Dividend</div><div class="kval ${cap.distribTotal<0?'red':'green'}">${fmtF(cap.distribTotal)}</div><div class="ksub">Retained + CY − dividends · excl. share capital &amp; premium</div></div>
+    <div class="kcard" style="border-color:var(--red)"><div class="klabel">Dividends Paid YTD</div><div class="kval ${cap.ardDivFY?'red':''}">${fmtF(cap.ardDivFY)}</div><div class="ksub">ARD to shareholder · ${_fyLbl}</div></div>
+    <div class="kcard" style="border-color:var(--accent)"><div class="klabel">Total Distributable Reserves</div><div class="kval ${cap.distribTotal<0?'red':'green'}">${fmtF(cap.distribTotal)}</div><div class="ksub">Retained earnings + current year − dividends · excl. share capital &amp; premium</div></div>
   </div>
   <div class="twrap"><table class="ptable">
-    <thead><tr><th style="text-align:left">Entity</th><th>Retained Earnings</th><th>Current Year</th><th>Dividends</th><th>Distributable Total</th></tr></thead>
+    <thead><tr><th style="text-align:left">Entity</th><th>Retained Earnings</th><th>Current Year</th><th>Dividends</th><th>Distributable Reserves</th></tr></thead>
     <tbody>
       <tr><td style="text-align:left">${FLAG_GB}ARD International</td><td>${fmtF(cap.ardRet)}</td><td class="${vc(cap.ardCY)}">${fmtF(cap.ardCY)}</td><td class="${vc(cap.ardDivBal)}">${cap.ardDivBal?fmtF(cap.ardDivBal):'—'}</td><td class="${vc(_ardD)}" style="font-weight:600">${fmtF(_ardD)}</td></tr>
       <tr><td style="text-align:left">${FLAG_GB}Oxbridge Associates UK Ltd</td><td>${fmtF(cap.ukRet)}</td><td class="${vc(cap.ukCY)}">${fmtF(cap.ukCY)}</td><td class="${vc(cap.ukDivBal)}">${cap.ukDivBal?fmtF(cap.ukDivBal):'—'}</td><td class="${vc(_ukD)}" style="font-weight:600">${fmtF(_ukD)}</td></tr>
@@ -1077,7 +1097,7 @@ function renderCapital(el) {
     </tbody>
   </table></div>
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);padding:14px 16px;font-size:12px;color:var(--text2);margin-bottom:12px">
-    <strong style="color:var(--text)">Dividends declared this financial year (${_fyLbl}, since 1 Apr):</strong> ARD → you ${fmtF(cap.ardDivFY)} · UK → ARD ${fmtF(cap.ukDivFY)} · BV → UK ${fmtF(cap.bvDivFY)}.${_bfNote}${cap.divOpenOK?'':' <span style="color:var(--red)">31 March balance sheet could not be read — "this FY" figures show the full Dividends balance.</span>'}
+    <strong style="color:var(--text)">Dividends declared this financial year (${_fyLbl}, since 1 Apr):</strong> ARD → shareholder ${fmtF(cap.ardDivFY)} · UK → ARD ${fmtF(cap.ukDivFY)} · BV → UK ${fmtF(cap.bvDivFY)}.${_bfNote}${cap.divOpenOK?'':' <span style="color:var(--red)">31 March balance sheet could not be read — "this FY" figures show the full Dividends balance.</span>'}
   </div>
   <div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);padding:14px 16px;font-size:12px;color:var(--text2)">
     <strong style="color:var(--text)">Distribution route:</strong> BV → UK Ltd → ARD → shareholders. Each step requires a board resolution. BV converted at ${d.fx.toFixed(4)} EUR/GBP. Dutch withholding tax may apply on BV dividends. Share capital and share premium excluded — not distributable.
@@ -1107,6 +1127,14 @@ function renderFacilities(el) {
   </div>`;}).join('')}`;
 }
 
+// ── TAX — corporation / income tax accounts in each org's Xero chart.
+// Tax is shown BELOW profit before tax (never mixed into trading costs), so a month in which a
+// year-to-date tax provision is posted doesn't look like a trading loss.
+const TAX_KEYS = ['Corporation Tax','Over/under provision','Deferred Tax Expense',
+  'Income Tax Exepense - CY','Income Tax Expense - CY','Income tax Expense - PY','Deferred Tax Adjustment'];
+const TAX_SET = new Set(TAX_KEYS);
+const taxOf = pl => TAX_KEYS.reduce((s,k)=>s+((pl&&pl[k])||0),0);
+
 // ── PERIODS VIEW
 let periodsState = { range: 'ytd', activeCol: null, data: null };
 
@@ -1119,32 +1147,38 @@ function calcMonthPnL(uk, bv, ard, fx) {
   const ukCOS     = ['Purchases','Purchase (inter company)','Logistic Costs','Damage/Shortage of goods','Plastic Packaging Tax','Warehouse Costs','Duty'].reduce((s,k)=>s+g(uk,k),0);
   const ukGP      = ('Gross Profit' in uk) ? g(uk,'Gross Profit') : (ukSales + ukInterco - ukCOS);
   const ukExclude = new Set(['Sales','Sales (inter company)','Purchases','Purchase (inter company)','Logistic Costs','Damage/Shortage of goods','Plastic Packaging Tax','Warehouse Costs','Duty','Inter-entity BV TP Adjustment','Sundry Receipts','Gross Profit','Net Profit','Foreign Currency Gains and Losses','Total Turnover','Total Cost of Sales','Total Administrative Costs','Total Other Income','Operating Profit','Profit on Ordinary Activities Before Taxation','Profit after Taxation','_fx']);
-  const ukTax     = g(uk,'Corporation Tax');
-  const ukAdmin   = ('Total Operating Expenses' in uk) ? g(uk,'Total Operating Expenses')
+  const ukTax     = taxOf(uk);
+  const ukAdminRaw= ('Total Operating Expenses' in uk) ? g(uk,'Total Operating Expenses')
                   : ('Total Administrative Costs' in uk) ? g(uk,'Total Administrative Costs')
-                  : Object.entries(uk).filter(([k])=>!ukExclude.has(k)&&!k.startsWith('Total ')&&k!=='Corporation Tax').reduce((s,[,v])=>s+v,0);
+                  : Object.entries(uk).filter(([k])=>!ukExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
   const ukOther   = g(uk,'Inter-entity BV TP Adjustment') + g(uk,'Sundry Receipts');
   const ukNet     = ('Net Profit' in uk) ? g(uk,'Net Profit')
                   : ('Profit after Taxation' in uk) ? g(uk,'Profit after Taxation')
-                  : (ukGP - ukAdmin + ukOther - ukTax);
+                  : (ukGP - ukAdminRaw + ukOther - ukTax);
+  const ukPBT     = ukNet + ukTax;
+  const ukAdmin   = ukGP + ukOther - ukPBT;   // admin excluding tax (balancing figure, foots to PBT)
 
   const bvExt     = g(bv,'External Sales');
   const bvInterco = g(bv,'Inter Co Sales');
   const bvCOS     = ['External COGS','Inter Co COGS','Logistic Costs','Warehouse Costs','External COGS - Import Duties','Labelling','Damage/Shortage of goods'].reduce((s,k)=>s+g(bv,k),0);
   const bvGross   = ('Gross Profit' in bv) ? g(bv,'Gross Profit') : (bvExt + bvInterco - bvCOS);
   const bvExclude = new Set(['External Sales','Inter Co Sales','External COGS','Inter Co COGS','Logistic Costs','Warehouse Costs','External COGS - Import Duties','Labelling','Damage/Shortage of goods','Gross Profit','Net Profit','Total Trading Income','Total Cost of Sales','Total Operating Expenses','_fx']);
-  const bvExp     = Object.entries(bv).filter(([k])=>!bvExclude.has(k)&&!k.startsWith('Total ')).reduce((s,[,v])=>s+v,0);
-  const bvNet     = ('Net Profit' in bv) ? g(bv,'Net Profit') : (bvGross - bvExp);
+  const bvTax     = taxOf(bv);
+  const bvExp     = Object.entries(bv).filter(([k])=>!bvExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
+  const bvNet     = ('Net Profit' in bv) ? g(bv,'Net Profit') : (bvGross - bvExp - bvTax);
 
   const ardInc    = g(ard,'Sales');
   const ardCOS2   = g(ard,'Direct Wages');
   const ardExclude= new Set(['Sales','Direct Wages','Gross Profit','Net Profit','Total Turnover','Total Cost of Sales','Total Administrative Costs','Operating Profit','Profit on Ordinary Activities Before Taxation','Profit after Taxation','_fx']);
-  const ardAdmin  = Object.entries(ard).filter(([k])=>!ardExclude.has(k)&&!k.startsWith('Total ')).reduce((s,[,v])=>s+v,0);
-  const ardNet    = ('Net Profit' in ard) ? g(ard,'Net Profit') : ('Profit after Taxation' in ard) ? g(ard,'Profit after Taxation') : ('Operating Profit' in ard) ? g(ard,'Operating Profit') : (ardInc - ardCOS2 - ardAdmin);
+  const ardTax    = taxOf(ard);
+  const ardAdmin  = Object.entries(ard).filter(([k])=>!ardExclude.has(k)&&!k.startsWith('Total ')&&!TAX_SET.has(k)).reduce((s,[,v])=>s+v,0);
+  const ardNet    = ('Net Profit' in ard) ? g(ard,'Net Profit') : ('Profit after Taxation' in ard) ? g(ard,'Profit after Taxation') : ('Operating Profit' in ard) ? g(ard,'Operating Profit') - ardTax : (ardInc - ardCOS2 - ardAdmin - ardTax);
 
   const extSales  = ukSales + c(bvExt);
   const gp        = ukGP + c(bvGross);
-  const net       = ukNet + c(bvNet) + ardNet;
+  const net       = ukNet + c(bvNet) + ardNet;      // after tax
+  const tax       = ukTax + c(bvTax) + ardTax;
+  const pbt       = net + tax;                      // before tax
   const gpPct     = extSales>0 ? gp/extSales : 0;
 
   // Product (cash) margin — Sales − product COGS only (matches management accounts)
@@ -1153,9 +1187,10 @@ function calcMonthPnL(uk, bv, ard, fx) {
   const margin    = ukMargin + c(bvMargin);
   const marginPct = extSales>0 ? margin/extSales : 0;
 
-  return {ukSales, ukInterco, ukGP, ukAdmin, ukNet, ukOther,
+  return {ukSales, ukInterco, ukGP, ukAdmin, ukNet, ukOther, ukTax, ukPBT,
           bvExtGBP:c(bvExt), bvIntercoEUR:bvInterco, bvGPGBP:c(bvGross), bvNetGBP:c(bvNet),
-          ardInc, ardNet, extSales, gp, net, gpPct, margin, marginPct};
+          bvTaxGBP:c(bvTax), bvPBTGBP:c(bvNet+bvTax),
+          ardInc, ardNet, ardTax, ardPBT:ardNet+ardTax, extSales, gp, net, tax, pbt, gpPct, margin, marginPct};
 }
 
 // ── PERIODS VIEW
@@ -1266,10 +1301,17 @@ function renderPeriods(el) {
     return `<tr class="${cls}"><td style="text-align:left;${indent?'padding-left:22px':''}">${label}</td>${tds}</tr>`;
   };
 
+  // Tax row: shown as a cost (negative) beneath profit before tax; '—' where nothing was posted
+  const taxRow=(label,vals)=>{
+    const tds=vals.map((v,i)=>`<td class="${v?'vn':'mt'}" style="${i===activeCol?'background:rgba(124,111,224,.08);font-weight:600':''}">${v?fmtF(-v):'—'}</td>`).join('');
+    return `<tr><td style="text-align:left;padding-left:22px">${label}</td>${tds}</tr>`;
+  };
+  const anyTax=(ms,k)=>ms.some(m=>Math.abs(m[k]||0)>0.5);
+
   el.innerHTML=`
   <div class="ph">
     <div class="pt">Periods — Monthly P&L</div>
-    <div class="ps">Click column to highlight · All £ · BV @ ${fx.toFixed(4)} · GP% = GP ÷ External Sales</div>
+    <div class="ps">Click column to highlight · All £ · BV @ ${fx.toFixed(4)} · GP% = GP ÷ External Sales · Tax shown below profit before tax, in the month Xero has it posted</div>
   </div>
   <div class="period-bar">
     <span style="font-size:11px;color:var(--text3);margin-right:4px">Quick select:</span>
@@ -1286,21 +1328,29 @@ function renderPeriods(el) {
         ${dataRow('Interco Sales',months.map(m=>(m.ukInterco||0)+((m.bvIntercoEUR||0)*fx)),'',false,true)}
         ${dataRow('Gross Profit',months.map(m=>m.gp),'mtr-t',true)}
         ${pctRow('Margin % (ext sales)',months.map(m=>m.marginPct))}
-        ${dataRow('Net Profit',months.map(m=>m.net),'mtr-t',true)}
+        ${dataRow('Profit Before Tax',months.map(m=>m.pbt),'mtr-t',true)}
+        ${taxRow('Corporation / income tax',months.map(m=>m.tax))}
+        ${dataRow('Profit After Tax',months.map(m=>m.net),'mtr-t',true)}
         <tr class="mtr-h"><td colspan="${n+1}">${FLAG_GB}UK Ltd</td></tr>
         ${dataRow('External Sales',months.map(m=>m.ukSales),'',false)}
         ${dataRow('Interco Sales',months.map(m=>m.ukInterco||0),'',false,true)}
         ${dataRow('Gross Profit',months.map(m=>m.ukGP),'',true)}
         ${dataRow('Admin Costs',months.map(m=>m.ukAdmin),'',false,true)}
-        ${dataRow('Net Profit',months.map(m=>m.ukNet),'mtr-t',true)}
+        ${anyTax(months,'ukTax')?`${dataRow('Profit Before Tax',months.map(m=>m.ukPBT),'',true)}
+        ${taxRow('Corporation tax',months.map(m=>m.ukTax))}
+        ${dataRow('Profit After Tax',months.map(m=>m.ukNet),'mtr-t',true)}`:dataRow('Net Profit',months.map(m=>m.ukNet),'mtr-t',true)}
         <tr class="mtr-h"><td colspan="${n+1}">${FLAG_NL}BV (€→£)</td></tr>
         ${dataRow('External Sales',months.map(m=>m.bvExtGBP),'',false)}
         ${dataRow('Interco Sales',months.map(m=>(m.bvIntercoEUR||0)*fx),'',false,true)}
         ${dataRow('Gross Profit',months.map(m=>m.bvGPGBP),'',true)}
-        ${dataRow('Net Profit',months.map(m=>m.bvNetGBP),'mtr-t',true)}
+        ${anyTax(months,'bvTaxGBP')?`${dataRow('Profit Before Tax',months.map(m=>m.bvPBTGBP),'',true)}
+        ${taxRow('Income tax',months.map(m=>m.bvTaxGBP))}
+        ${dataRow('Profit After Tax',months.map(m=>m.bvNetGBP),'mtr-t',true)}`:dataRow('Net Profit',months.map(m=>m.bvNetGBP),'mtr-t',true)}
         <tr class="mtr-h"><td colspan="${n+1}">${FLAG_GB}ARD International</td></tr>
         ${dataRow('Mgmt Fee',months.map(m=>m.ardInc),'',false)}
-        ${dataRow('Net Profit',months.map(m=>m.ardNet),'mtr-t',true)}
+        ${anyTax(months,'ardTax')?`${dataRow('Profit Before Tax',months.map(m=>m.ardPBT),'',true)}
+        ${taxRow('Corporation tax',months.map(m=>m.ardTax))}
+        ${dataRow('Profit After Tax',months.map(m=>m.ardNet),'mtr-t',true)}`:dataRow('Net Profit',months.map(m=>m.ardNet),'mtr-t',true)}
       </tbody>
     </table>
   </div>`;
